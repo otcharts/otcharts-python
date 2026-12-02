@@ -12,7 +12,9 @@ jobs:
   # runs them, but a release can be cut from any commit, so they run again here
   # against exactly the tree being shipped.
   test:
-    runs-on: ubuntu-latest
+    # Python 3.8 has no build for ubuntu-24.04 (today's ubuntu-latest), so
+    # setup-python fails there; it still has one for 22.04.
+    runs-on: ${{ matrix.python == '3.8' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     strategy:
       matrix:
         python: ["3.8", "3.12", "3.13"]
