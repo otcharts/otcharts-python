@@ -10,6 +10,7 @@ tell from a status code they never see.
 __all__ = [
     "OTChartsError", "AuthError", "PlanError", "NotFound",
     "QuotaExceeded", "TooManyStreams", "HouseBusy", "TransportError",
+    "IndicatorNotOpen", "NotSupported",
 ]
 
 
@@ -34,14 +35,56 @@ class AuthError(OTChartsError):
 class PlanError(OTChartsError):
     """402 or 403 -- the key is good; the plan does not open what you asked for.
 
-    Four ways to arrive here, and the server's message says which: the account
+    Five ways to arrive here, and the server's message says which: the account
     holds no data plan (402), it holds one that does not carry this book (403),
     it is on the free tier and the instrument is outside the five that tier
-    opens on each book (403, and the message names the five), or it asked to
+    opens on each book (403, and the message names the five), it asked to
     page back with `before` from the free tier, which reads the live window
-    only (403, and the message links the paid tiers). Said apart from
-    AuthError on purpose: hunting for a bad key when the key is fine wastes an
-    afternoon.
+    only (403, and the message links the paid tiers), or it asked for an
+    indicator its plan does not open (403; see IndicatorNotOpen). Said apart
+    from AuthError on purpose: hunting for a bad key when the key is fine
+    wastes an afternoon.
+
+    When the server's refusal says what WOULD be open, it is carried here:
+    `open` is a list (empty when the server named none) and `upgrade` is the
+    page that sells it, or None.
+    """
+
+    def __init__(self, message, status=None, body=None, open=None, upgrade=None):
+        super().__init__(message, status, body)
+        self.open = list(open) if open else []
+        self.upgrade = upgrade
+
+
+class IndicatorNotOpen(PlanError):
+    """403 on an indicator -- your plan does not open THIS one. Nothing was charged.
+
+    Every key with requests reads RSI. Run and Desk read all of them; Lite and
+    Build read the rest with the indicators add-on. `open` lists the ids this
+    key CAN read (today `["rsi"]`) and `upgrade` is where the add-on is sold:
+
+        try:
+            otc.indicator("macd", "otc", "EURUSD_otc")
+        except IndicatorNotOpen as e:
+            print(e.open)                       # ['rsi']
+            vals = otc.indicator(e.open[0], "otc", "EURUSD_otc")
+
+    `indicators()` says the same up front: `Indicator.open` per entry, and
+    `.access` on the list. A subclass of PlanError, so an `except PlanError`
+    you already have catches it.
+    """
+
+
+class NotSupported(OTChartsError):
+    """422 -- the indicator needs volume and this book's bars carry none.
+
+    IQ Option's OTC instruments, Quotex OTC and BinoDex carry no volume, so the
+    volume indicators (`Indicator.needs_volume`) are refused there. The key is
+    fine and nothing was charged. Pick an indicator whose `needs_volume` is
+    False, or read the same indicator on a book that has volume: the real
+    market (`forex`), the two live books (`po_live`, `quotex_live`) and Pocket
+    Option OTC (`otc`) carry it. Retrying changes nothing, so a stream is not
+    reconnected on this.
     """
 
 

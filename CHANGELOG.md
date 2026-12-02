@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.8.0
+
+Version note: the plan once called this 0.7.1. It adds methods, an exception
+and a field, so by the usual rules it is a minor release.
+
+- **Indicators.** `indicators()` lists them (an `IndicatorList`: a plain list of
+  `Indicator`, with `.access`, `.access_note` and `.volume_note` from the
+  server). `indicator(id, venue, symbol, tf=60, limit=300, **params)` returns
+  `IndicatorValue(time, closed, values)` rows; keywords become `param.<key>`.
+  `indicator_stream(...)` is a generator of the same, with the reconnection
+  policy of `stream()`. `dropped`, `unavailable` and `closed` events are
+  survived, `replaced` ends it, and a 402/403/422 is never retried.
+- **`IndicatorNotOpen`**, a `PlanError`, for a 403 on an indicator the plan does
+  not open. `PlanError` now carries `open` (a list, empty when the server named
+  none) and `upgrade` (a link or `None`).
+- **`NotSupported`** for a 422: a volume indicator on a book without volume.
+- **Seven books.** `po_live` (Pocket Option live) and `quotex_live` (Quotex
+  live) join the five; docs updated. `venues()` lists seven.
+- **`Usage.instruments_per_stream_by_book`**, a dict of book to pairs per
+  stream (`None` for no limit), `{}` against an older server.
+  `instruments_per_stream` stays. Several pairs per stream work on every book,
+  not just `otc` and `quotex`; the `stream()` docstring and README now say so.
+- Internals: one SSE parser (`event:` names are read) and one reconnection loop
+  shared by both streams.
+- **Fix:** on the `forex` book `stream()` yielded every price twice, the second
+  time with an empty `symbol` on a multi-pair stream: the feed follows each
+  priced tick with the forming bar as an unnamed `{"type":"tick","close":...}`
+  event, and the client read its `close` as a tick. It is skipped now. Found
+  in the end-to-end run against a staging shell; no test had that shape.
+- README: books table, streams by plan, add-ons, an Indicators section.
+
+
 ## 0.7.0
 
 - **`Instrument.open`** — whether the broker has the instrument open for trading

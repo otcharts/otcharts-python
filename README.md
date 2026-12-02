@@ -1,9 +1,10 @@
 # otcharts
 
 Market data from the OTC books of four binary options brokers — **Pocket Option,
-Quotex, IQ Option, BinoDex** — and the real institutional FX market, as JSON.
-One dependency-free Python package for trading research, backtesting and live
-signal work.
+Quotex, IQ Option, BinoDex** — the real institutional FX market, and live-pair
+books for Pocket Option and Quotex, as JSON, with indicators computed on the
+server. One dependency-free Python package for trading research, backtesting and
+live signal work.
 
 **Free to try, with no card.** Every confirmed account gets a free month on one
 book of its choosing: five instruments on it and 200 requests.
@@ -25,8 +26,8 @@ for i in otc.symbols("otc"):                        # never guess an id
 bars = otc.candles("iq", "EURUSD-OTC", tf=60, limit=300)
 print(bars[-1].close)
 
-# Live prices come with the data plans (from Lite up). On Pocket Option and
-# Quotex one stream carries a whole watchlist on one connection.
+# Live prices come with the data plans (from Lite up). One stream can carry
+# several pairs on one connection; how many depends on your plan and the book.
 for tick in otc.stream("otc", "EURUSD_otc"):
     print(tick.symbol, tick.price)
 ```
@@ -102,6 +103,12 @@ raises `PlanError`, and the message names the five that are open.
 A [paid plan](https://otcharts.com/pricing#api) opens the whole of a book and
 raises the quotas. It is the same key and the same code either way.
 
+**Books and add-ons.** Lite and Build open one book, Run opens three, Desk opens
+all seven. An extra book can be added to Lite, Build or Run for $30 a month
+($300 a year); it shares the plan's requests and streams. The
+[indicators](#indicators) add-on is $20 a month ($200 a year) on Lite and Build;
+Run and Desk include it.
+
 ## The books, and their symbol formats
 
 Ids are **not** portable between books. This catches everyone once:
@@ -113,17 +120,23 @@ Ids are **not** portable between books. This catches everyone once:
 | `iq` | IQ Option | `EURUSD-OTC` (hyphen, uppercase) |
 | `binodex` | BinoDex | `EUR/USD-OTC` (slash), `TRX-OTC` |
 | `forex` | Real market, institutional feed | `EURUSD` |
+| `po_live` | Pocket Option live — 19 currency pairs, real-market prices, Pocket Option's payout | `EURUSD` |
+| `quotex_live` | Quotex live — 20 currency pairs plus `XAUUSD` and `XAGUSD`, real-market prices, Quotex's payout | `EURUSD`, `XAUUSD` |
 
 ```python
 otc.venues()            # every book, and whether your plan opens it
 otc.symbols("otc")      # every instrument in one, with the exact id to send
 ```
 
+The two live books take their prices from the real forex feed and each carries
+its broker's payout; a pair the broker shuts shows `open is False`. Check
+`otc.symbols("po_live")` for the exact ids.
+
 Do not keep your own list. A book drops instruments it stops quoting, and a
 hand-written list goes stale silently — the first thing you notice is an empty
 response for a pair delisted weeks ago. `symbols()` is the live catalogue;
 [the cross-reference](https://otcharts.com/symbols) is the same thing for
-a human, all five books side by side.
+a human, all the books side by side.
 
 Each instrument also says whether you can trade it right now, and what it pays:
 
@@ -163,6 +176,20 @@ except PlanError:          # 402/403 — key is fine; the plan does not open thi
     ...                    #   book, this instrument, or paging back with before=
 ```
 
+Two refusals come with the indicators (see [Indicators](#indicators)), and neither
+costs anything:
+
+```python
+from otcharts import IndicatorNotOpen, NotSupported
+
+try:
+    otc.indicator("macd", "otc", "EURUSD_otc")
+except IndicatorNotOpen as e:   # 403 — a PlanError, so `except PlanError` catches it too
+    print(e.open, e.upgrade)    #   ['rsi'] and the page that sells the add-on
+except NotSupported:            # 422 — a volume indicator on a book with no volume
+    ...                         #   pick one with needs_volume False, or another book
+```
+
 `AuthError` (401) is worth one note: a password reset revokes every API key on the
 account, so a key that worked yesterday may simply have been revoked.
 
@@ -172,7 +199,8 @@ account, so a key that worked yesterday may simply have been revoked.
 u = otc.usage()
 print(u.used, "of", u.quota, "-", u.remaining, "left")
 print("resets at", u.resets)                  # unix seconds, next midnight UTC
-print(u.instruments_per_stream, "per stream") # None on Desk: the whole book
+print(u.instruments_per_stream_by_book)       # {"otc": 5, "forex": 1, ...}; None = no limit
+print(u.instruments_per_stream, "per stream") # the older single figure
 ```
 
 **This call is free** — it does not count against the quota it reports, so a
@@ -186,8 +214,8 @@ if u.remaining < 500:
 
 ## Streaming
 
-One connection, and on Pocket Option's and Quotex's books it can carry **many
-instruments** (from Lite up; the free tier has no stream):
+One connection can carry **many instruments** on every book (from Lite up; the
+free tier has no stream):
 
 ```python
 for tick in otc.stream("otc", ["EURUSD_otc", "GBPUSD_otc", "XAUUSD_otc"]):
@@ -198,12 +226,19 @@ This is the difference between following a watchlist and exhausting a quota
 polling it. Fifty pairs asked for once a minute is **72,000 requests a day**;
 fifty pairs on one stream is **one**, and holding it costs nothing further.
 
-How many one stream may carry is a property of your plan —
-`usage().instruments_per_stream`, or `None` for no limit. Ask for more and the
-refusal names the number. Several instruments on one connection works on
-Pocket Option (`otc`) and Quotex (`quotex`); IQ, BinoDex and the real market
-take one symbol per stream, because there a second instrument really is a
-second connection.
+How many one stream may carry depends on your plan and, on Lite, the book:
+
+| plan | pairs per stream |
+|---|---|
+| Lite | 5 on `otc` and `quotex`, 1 on the other books |
+| Build | 10 |
+| Run | 50 |
+| Desk | the whole book (no limit) |
+
+`usage().instruments_per_stream_by_book` gives the number for each book
+(`None` for no limit); ask for more and the refusal names the number. A BinoDex
+stream with several pairs updates about once a second; a single pair about 2.5
+times a second.
 
 A single symbol still works exactly as before:
 
@@ -221,6 +256,69 @@ Reconnection is on by default and is deliberately selective. Dropped sockets and
 key or a plan that does not open the book is **not** retried, because it will fail
 identically forever and a client hammering a 402 in a loop is a client that gets
 limited. Pass `reconnect=False` to handle it yourself.
+
+## Indicators
+
+The server computes 98 indicators on the same books and instruments as candles,
+with the same key, so there is nothing to install and no maths to keep in step.
+**RSI is open to every key with requests**, so start there:
+
+```python
+rsi = otc.indicator("rsi", "otc", "EURUSD_otc", tf=60, period=14)
+last = rsi[-1]
+print(last.time, last.closed, last.values["rsi"])    # closed=False: still forming
+```
+
+`indicator()` returns a list of `IndicatorValue(time, closed, values)`, oldest
+first. `values` maps each line's name to a float, or `None` while the indicator
+warms up. Settings are keywords: periods are whole numbers, multipliers take
+decimals. Bollinger Bands with a 2.5 multiplier:
+
+```python
+bb = otc.indicator("bb", "forex", "EURUSD", tf=300, period=20, mult=2.5)
+print(bb[-1].values["upper"], bb[-1].values["lower"])
+```
+
+Not sure what an indicator is called or takes? Ask:
+
+```python
+found = otc.indicators()
+print(found.access, found.access_note)               # "rsi" or "all", and why
+for i in found:
+    if i.open and not i.needs_volume:
+        print(i.id, [s.key for s in i.settings], [l.name for l in i.lines])
+```
+
+Live values arrive on a stream, one indicator and one instrument per stream:
+
+```python
+for v in otc.indicator_stream("rsi", "otc", "EURUSD_otc", tf=60):
+    print(v.time, v.closed, v.values["rsi"])
+```
+
+It opens with the newest closed value and the forming one. After that the
+forming value arrives at most once a second and each candle's final value
+(`closed=True`) about two seconds after it closes. A forming value is replaced
+by the next one with the same `time`. A book can correct a candle after it
+closes (Quotex, minutes later): a final value you already have stays what it
+was, and later values follow the correction. The server's `dropped` and
+`unavailable` events (feed restarting, indicator service down) are not yielded
+and the generator keeps listening, since values resume by themselves; `closed`
+(the broker has shut the pair) is not yielded either and the stream stays open;
+`replaced` (a newer stream from your account took its place) ends the generator
+without reconnecting. Reconnection is the same as `stream()`, and a 403 or 422
+is never retried.
+
+**What costs what.** A values call is one request. A stream is one request plus
+one of your plan's live streams for as long as it runs.
+
+**Who reads what.** Run and Desk read every indicator; Lite and Build read them
+with the indicators add-on; every other key with requests reads RSI. An
+indicator your plan does not open raises `IndicatorNotOpen` (403, carrying
+`open` and `upgrade`). Volume indicators (`needs_volume`) are refused on books
+without volume — IQ Option's OTC instruments, Quotex OTC and BinoDex — with
+`NotSupported` (422). Neither is charged. On the forex and live books the
+volume counts the price updates in the bar, not money traded.
 
 ## Older history
 

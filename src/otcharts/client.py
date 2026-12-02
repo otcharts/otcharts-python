@@ -26,18 +26,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .errors import (
-    AuthError, HouseBusy, NotFound, OTChartsError, PlanError,
-    QuotaExceeded, TooManyStreams, TransportError,
+    AuthError, HouseBusy, IndicatorNotOpen, NotFound, NotSupported,
+    OTChartsError, PlanError, QuotaExceeded, TooManyStreams, TransportError,
 )
 
-__all__ = ["Client", "Candle", "Instrument", "Tick", "Usage", "Venue"]
+__all__ = [
+    "Client", "Candle", "Instrument", "Tick", "Usage", "Venue",
+    "Indicator", "IndicatorList", "IndicatorSetting", "IndicatorLine",
+    "IndicatorValue",
+]
 
 DEFAULT_BASE = "https://otcharts.com"
-USER_AGENT = "otcharts-python/0.7.0 (+https://github.com/otcharts/otcharts-python)"
+USER_AGENT = "otcharts-python/0.8.0 (+https://github.com/otcharts/otcharts-python)"
+
+
+class _Stop(Exception):
+    """Internal: end a stream for good, quietly."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +140,12 @@ class Usage:
     window that is, so you can sleep until it rather than compute a midnight
     that may not be the right boundary. `instruments_per_stream` is None on
     Desk, which carries the whole book on one connection.
+
+    Several pairs per stream work on every book now, and the number can differ
+    by book (Lite: 5 on `otc` and `quotex`, 1 elsewhere). `instruments_per_stream_by_book`
+    maps a book id to its number, or to None for no limit -- read that one
+    before opening a stream. It is `{}` against a server old enough not to send
+    it, and `instruments_per_stream` is kept for the same reason.
     """
     plan: str
     plan_name: str
@@ -145,6 +159,7 @@ class Usage:
     streams_limit: int
     instruments_per_stream: object
     keys: int
+    instruments_per_stream_by_book: dict = field(default_factory=dict, hash=False)
 
     @property
     def quota_per(self):
@@ -169,7 +184,116 @@ class Usage:
             streams_limit=int(st.get("limit", 0)),
             instruments_per_stream=st.get("instrumentsPerStream"),
             keys=int(d.get("keys", 0)),
+            instruments_per_stream_by_book=dict(
+                st.get("instrumentsPerStreamByBook") or {}),
         )
+
+
+@dataclass(frozen=True)
+class IndicatorSetting:
+    """One setting an indicator takes, as the server describes it.
+
+    Pass it to indicator() as a keyword named `key`. `integer` says whether it
+    must be a whole number (periods) or may be a decimal (multipliers).
+    """
+    key: str
+    default: Optional[float] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+    integer: bool = False
+
+
+@dataclass(frozen=True)
+class IndicatorLine:
+    """One line an indicator draws: its name is the key in IndicatorValue.values."""
+    name: str
+    kind: str = "line"
+
+
+@dataclass(frozen=True)
+class Indicator:
+    """One indicator the server computes.
+
+    `open` is whether THIS key may read it: every key with requests reads RSI;
+    the rest need Run, Desk, or the indicators add-on. Asking for one that is
+    not open raises IndicatorNotOpen and costs nothing. `needs_volume` marks
+    the ones that read the bars' volume, which IQ Option's OTC instruments,
+    Quotex OTC and BinoDex do not carry (NotSupported there). `overlay` is
+    whether it is drawn over the price (True) or in its own pane. `served` is
+    whether the server computes it right now.
+    """
+    id: str
+    name: str
+    category: str = ""
+    overlay: bool = False
+    settings: tuple = ()
+    lines: tuple = ()
+    served: bool = True
+    needs_volume: bool = False
+    open: bool = True
+
+    @classmethod
+    def _from(cls, d):
+        return cls(
+            id=str(d["id"]),
+            name=str(d.get("name", d["id"])),
+            category=str(d.get("category", "")),
+            overlay=bool(d.get("overlay", False)),
+            settings=tuple(
+                IndicatorSetting(str(x["key"]), _number(x.get("default")),
+                                 _number(x.get("min")), _number(x.get("max")),
+                                 bool(x.get("integer", False)))
+                for x in d.get("settings", [])),
+            lines=tuple(IndicatorLine(str(x["name"]), str(x.get("kind", "line")))
+                        for x in d.get("lines", [])),
+            served=bool(d.get("served", True)),
+            needs_volume=bool(d.get("needs_volume", False)),
+            # An older answer without the flag gave no reason to think it shut.
+            open=bool(d.get("open", True)),
+        )
+
+
+class IndicatorList(list):
+    """What indicators() returns: a plain list of Indicator, plus what the
+    server said about the key.
+
+    `access` is "all" or "rsi" (None if the server did not say) -- which
+    indicators THIS key reads. `access_note` says why and how to widen it, and
+    `volume_note` explains the needs_volume indicators; both are "" when absent.
+
+        found = otc.indicators()
+        print(found.access, found.access_note)
+        readable = [i.id for i in found if i.open]
+    """
+    access = None
+    access_note = ""
+    volume_note = ""
+
+
+@dataclass(frozen=True)
+class IndicatorValue:
+    """One indicator reading. `time` is the candle's open, in whole seconds, on
+    the same clock as that book's candles (UTC, except `otc`: two hours ahead).
+
+    `values` maps each line's name to a float, or to None where the indicator
+    has no number yet (its warm-up, or a gap). Single-line indicators have one
+    key, the indicator's own name (RSI: "rsi"); Bollinger has "middle", "upper"
+    and "lower". `closed` is True for a finished candle -- a final value -- and
+    False for the one still forming, which will be replaced by the next value
+    with the same `time`.
+    """
+    time: int
+    closed: bool
+    values: dict
+
+    @classmethod
+    def _from(cls, d):
+        return cls(int(d.get("time", 0)),
+                   # Only the newest row of a values call carries `closed`;
+                   # every row before it is a finished candle.
+                   d["closed"] if isinstance(d.get("closed"), bool) else True,
+                   {k: _number(v) for k, v in d.items()
+                    if k not in ("time", "closed")})
 
 
 class Client:
@@ -218,8 +342,12 @@ class Client:
             body = e.read().decode("utf-8", "replace")
         except Exception:
             body = ""
+        parsed = {}
         try:
-            msg = json.loads(body).get("error") or body
+            parsed = json.loads(body)
+            if not isinstance(parsed, dict):
+                parsed = {}
+            msg = parsed.get("error") or body
         except Exception:
             msg = body
         s = e.code
@@ -233,7 +361,16 @@ class Client:
             # unmapped, 403 arrived as a bare OTChartsError and slipped past
             # the `except PlanError` the README tells people to write, which is
             # the refusal a free-tier key meets first.
-            return PlanError(msg or "your plan does not open this", s, body)
+            extra = dict(open=parsed.get("open") if isinstance(parsed.get("open"), list) else None,
+                         upgrade=parsed.get("upgrade") if isinstance(parsed.get("upgrade"), str) else None)
+            if s == 403 and parsed.get("indicator"):
+                # An indicator the plan does not open: the body names it and
+                # lists what IS open. Said as its own kind of PlanError.
+                return IndicatorNotOpen(msg or "your plan does not open this indicator",
+                                        s, body, **extra)
+            return PlanError(msg or "your plan does not open this", s, body, **extra)
+        if s == 422:
+            return NotSupported(msg or "not supported on this book", s, body)
         if s == 404:
             return NotFound(msg or "no such venue or symbol", s, body)
         if s == 429:
@@ -256,7 +393,7 @@ class Client:
     def venues(self):
         """Every book, and whether your plan opens it.
 
-        All five are always listed whatever you hold -- a short list could not
+        All seven are always listed whatever you hold -- a short list could not
         tell a plan limit from a missing feature.
         """
         with self._request("/v1/venues") as r:
@@ -514,11 +651,13 @@ class Client:
         single loop can sort them.
 
         How many instruments one stream may carry is a property of your plan --
-        `usage().instruments_per_stream`, or None for no limit. Asking for more
-        than that is refused with a message naming the number. Only the Pocket
-        Option book (`otc`) carries several on one connection today; the others
-        take one symbol per stream, because there a second instrument really is
-        a second connection.
+        `usage().instruments_per_stream_by_book[venue]`, or None for no limit.
+        Asking for more than that is refused with a message naming the number. Every book
+        carries several on one connection, and the number is per plan AND per
+        book: Lite 5 on `otc` and `quotex` and 1 elsewhere, Build 10, Run 50,
+        Desk the whole book. `usage().instruments_per_stream_by_book` gives
+        the number for each book. A BinoDex stream with several pairs updates
+        about once a second; a single pair about 2.5 times a second.
 
         Read the `connected` event's symbol list if you need to know what the
         book actually subscribed you to: an instrument that is not quoting right
@@ -534,16 +673,29 @@ class Client:
         retried after the delay the server asked for, not sooner.
         """
         wanted = self._symbol_param(symbol)
+        yield from self._keep_open(
+            lambda: self._stream_once(venue, wanted), reconnect, max_backoff)
+
+    def _keep_open(self, once, reconnect, max_backoff):
+        """Run `once()` -- a generator over one connection -- and reopen it.
+
+        The one reconnection policy, shared by stream() and indicator_stream():
+        transport failures and HouseBusy are retried, everything else (a 401,
+        402, 403, 404, 422) is raised, because it fails identically forever.
+        `once` may raise _Stop to end the stream for good without an error.
+        """
         backoff = 1.0
         while True:
             try:
-                yield from self._stream_once(venue, wanted)
+                yield from once()
                 if not reconnect:
                     return
                 # A clean end of stream still means the feed stopped; pause
                 # briefly rather than spin reopening it.
                 time.sleep(min(backoff, max_backoff))
                 backoff = min(backoff * 2, max_backoff)
+            except _Stop:
+                return
             except HouseBusy as e:
                 if not reconnect:
                     raise
@@ -554,21 +706,27 @@ class Client:
                 time.sleep(min(backoff, max_backoff))
                 backoff = min(backoff * 2, max_backoff)
 
-    def _stream_once(self, venue, wanted):
-        r = self._request("/v1/stream", {"venue": venue, "symbol": wanted},
-                          stream=True)
-        # With several instruments on one connection the caller's parameter is
-        # no longer a sensible fallback for an unlabelled tick -- it would tag
-        # every price with the whole comma list. A tick without a symbol is
-        # only ever a single-symbol stream, so fall back to that and to "" when
-        # there is more than one.
-        default = wanted if "," not in wanted else ""
+    @staticmethod
+    def _events(r):
+        """The events of one SSE response as (name, data dict).
+
+        `name` is "message" for an event with no `event:` line. Keepalive
+        comments, malformed JSON and non-object data are skipped. Closes the
+        response when the generator is closed or finishes.
+        """
+        name = "message"
         try:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    name = "message"          # a blank line ends an event
+                    continue
                 # Keepalive comments hold the connection open through proxies
                 # that kill idle streams; they carry no data.
-                if not line or line.startswith(":"):
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    name = line[6:].strip() or "message"
                     continue
                 if not line.startswith("data:"):
                     continue
@@ -579,13 +737,147 @@ class Client:
                     d = json.loads(payload)
                 except ValueError:
                     continue
-                price = d.get("price", d.get("close"))
-                if price is None:
-                    continue
-                yield Tick(int(d.get("time", 0)), float(price),
-                           str(d.get("symbol", default)))
+                if isinstance(d, dict):
+                    yield name, d
         finally:
             r.close()
+
+    def _stream_once(self, venue, wanted):
+        r = self._request("/v1/stream", {"venue": venue, "symbol": wanted},
+                          stream=True)
+        # With several instruments on one connection the caller's parameter is
+        # no longer a sensible fallback for an unlabelled tick -- it would tag
+        # every price with the whole comma list. A tick without a symbol is
+        # only ever a single-symbol stream, so fall back to that and to "" when
+        # there is more than one.
+        default = wanted if "," not in wanted else ""
+        for _, d in self._events(r):
+            # The forex feed sends, after each priced tick, a second unnamed
+            # event: the forming bar as {"type": "tick", "pair": ..., "close":
+            # ...}. It repeats the price that was just yielded, so counting it
+            # doubled every tick and, with several pairs, left it unlabelled.
+            if d.get("type") == "tick" and "price" not in d:
+                continue
+            price = d.get("price", d.get("close"))
+            if price is None:
+                continue
+            yield Tick(int(d.get("time", 0)), float(price),
+                       str(d.get("symbol", default)))
+
+    # ── indicators ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _indicator_query(venue, symbol, tf, params, **extra):
+        q = {"venue": venue, "symbol": str(symbol), "tf": tf}
+        q.update(extra)
+        for k, v in params.items():
+            # Sent as given: the server knows the range and whether a setting
+            # is whole-numbered, and says so better than a copy of it here.
+            q["param." + k] = v
+        return q
+
+    def indicators(self):
+        """Every indicator the server computes, and which ones THIS key reads.
+
+        Returns an IndicatorList: a plain list of Indicator, with `.access`
+        ("all", or "rsi" for a key that reads RSI only), `.access_note` (why,
+        and how to widen it) and `.volume_note` on it.
+
+            found = otc.indicators()
+            print(found.access)                          # "rsi"
+            print([i.id for i in found if i.open])       # ['rsi']
+            bb = next(i for i in found if i.id == "bb")
+            print([(s.key, s.default) for s in bb.settings])
+
+        Costs one request. Read each entry's `settings` for the keywords
+        indicator() takes, and `lines` for the keys of IndicatorValue.values.
+        """
+        with self._request("/v1/indicators") as r:
+            data = json.loads(r.read().decode())
+        out = IndicatorList(Indicator._from(i) for i in data.get("indicators", []))
+        out.access = data.get("access")
+        out.access_note = str(data.get("access_note") or "")
+        out.volume_note = str(data.get("volume_note") or "")
+        return out
+
+    def indicator(self, id, venue, symbol, tf=60, limit=300, **params):
+        """An indicator's values over recent candles, oldest first.
+
+        Returns a list of IndicatorValue. Same key, books and instruments as
+        candles(); `tf` is in seconds. Settings are keywords, sent as
+        `param.<key>=`: periods are whole numbers, multipliers take decimals.
+
+            rsi = otc.indicator("rsi", "otc", "EURUSD_otc", period=14)
+            print(rsi[-1].values["rsi"], rsi[-1].closed)
+
+            bb = otc.indicator("bb", "forex", "EURUSD", tf=300, mult=2.5)
+            print(bb[-1].values["upper"], bb[-1].values["lower"])
+
+        The newest value is usually the candle still forming (`closed` is
+        False); every earlier one is final. The first values of a series can be
+        None while the indicator warms up -- the server fetches extra bars to
+        cover it. One request, whatever `limit` is. Nothing is validated here:
+        a setting out of range, or an unknown one, comes back from the server
+        as an OTChartsError with its message.
+
+        RSI is open to every key with requests. Another indicator on a plan
+        that does not open it raises IndicatorNotOpen (a PlanError, carrying
+        `open` and `upgrade`); a volume indicator on a book without volume
+        raises NotSupported. Neither is charged.
+        """
+        q = self._indicator_query(venue, symbol, tf, params, limit=limit)
+        with self._request("/v1/indicators/" + urllib.parse.quote(str(id), safe=""), q) as r:
+            data = json.loads(r.read().decode())
+        return [IndicatorValue._from(row) for row in data.get("rows", [])]
+
+    def indicator_stream(self, id, venue, symbol, tf=60, reconnect=True,
+                         max_backoff=60, **params):
+        """An indicator's live values, as a generator that yields IndicatorValue.
+
+            for v in otc.indicator_stream("rsi", "otc", "EURUSD_otc", tf=60):
+                print(v.time, v.closed, v.values["rsi"])
+
+        It opens with the newest closed value and the forming one at once. After
+        that a forming value arrives at most once a second, and each candle's
+        FINAL value (`closed=True`) about two seconds after the candle closes.
+        A forming value is replaced by the next with the same `time`; act on
+        `closed` values if you need them to stay put. A book can correct a
+        candle after it closes (Quotex, minutes later): a final value you
+        already have stays what it was, and later values follow the correction.
+
+        Costs one request and one of your plan's live streams, held as long as
+        it runs. One instrument, one indicator per stream.
+
+        What it does with the server's other events:
+
+        - `dropped` (the feed is restarting) and `unavailable` (the indicator
+          service is down): nothing is yielded and the generator keeps
+          listening -- values resume by themselves.
+        - `closed` (the broker has closed this instrument): nothing is yielded
+          and the stream stays open. Values may keep following the price, but
+          the pair cannot be traded; check `Instrument.open` in symbols() if
+          you must know.
+        - `replaced` (a newer stream from your account took this one's place):
+          the generator ENDS and does not reconnect, or two programs would
+          keep taking the stream from each other.
+
+        Reconnection is the same as stream(): dropped sockets and HouseBusy are
+        retried; a 401, 402, 403 (IndicatorNotOpen) or 422 (NotSupported) is
+        raised, never retried. A reconnect repeats the newest values. Pass
+        reconnect=False to handle it yourself.
+        """
+        q = self._indicator_query(venue, symbol, tf, params)
+        path = "/v1/indicators/" + urllib.parse.quote(str(id), safe="") + "/stream"
+
+        def once():
+            r = self._request(path, q, stream=True)
+            for name, d in self._events(r):
+                if name == "value":
+                    yield IndicatorValue._from(d)
+                elif name == "replaced":
+                    raise _Stop()
+                # connected, dropped, unavailable, closed: informational.
+
+        yield from self._keep_open(once, reconnect, max_backoff)
 
     # ── convenience ────────────────────────────────────────────────────────
     def dataframe(self, venue, symbol, tf=60, limit=300):

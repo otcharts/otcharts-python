@@ -17,8 +17,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import otcharts
 from otcharts import client as client_mod
 from otcharts import (
-    AuthError, Client, HouseBusy, NotFound, PlanError,
-    QuotaExceeded, TooManyStreams,
+    AuthError, Client, HouseBusy, IndicatorNotOpen, IndicatorValue, NotFound,
+    NotSupported, OTChartsError, PlanError, QuotaExceeded, TooManyStreams,
 )
 
 ROUTES = {}          # path -> (status, headers, body)
@@ -660,3 +660,252 @@ class TestHistory(Base):
             list(self.client().history("binodex", "EUR/USD-OTC", tf=60))
         self.assertEqual(caught.exception.status, 400)
         self.assertIn("keeps no history", str(caught.exception))
+
+
+def sse(*events):
+    """An SSE body from (name, dict) pairs."""
+    return "".join("event: %s\ndata: %s\n\n" % (n, json.dumps(d)) for n, d in events)
+
+
+class TestIndicatorList(Base):
+    BODY = json.dumps({
+        "access": "rsi", "access_note": "this key reads RSI.", "volume_note": "vol",
+        "indicators": [
+            {"id": "rsi", "name": "RSI", "category": "Oscillators", "overlay": False,
+             "settings": [{"key": "period", "default": 14, "min": 1, "max": 500, "integer": True}],
+             "lines": [{"name": "rsi", "kind": "line"}],
+             "served": True, "needs_volume": False, "open": True},
+            {"id": "bb", "name": "Bollinger Bands", "category": "Channels & Bands", "overlay": True,
+             "settings": [{"key": "period", "default": 20, "min": 1, "max": 500, "integer": True},
+                          {"key": "mult", "default": 2, "min": 0.1, "max": 20, "integer": False}],
+             "lines": [{"name": "middle", "kind": "line"}, {"name": "upper", "kind": "line"},
+                       {"name": "lower", "kind": "line"}],
+             "served": True, "needs_volume": False, "open": False},
+            {"id": "obv", "name": "OBV", "needs_volume": True, "open": False},
+        ]})
+
+    def test_entries_and_access_are_parsed(self):
+        ROUTES["/v1/indicators"] = (200, {}, self.BODY)
+        found = self.client().indicators()
+        self.assertEqual([i.id for i in found], ["rsi", "bb", "obv"])
+        self.assertEqual((found.access, found.access_note, found.volume_note),
+                         ("rsi", "this key reads RSI.", "vol"))
+        rsi, bb, obv = found
+        self.assertTrue(rsi.open)
+        self.assertFalse(bb.open)
+        self.assertTrue(bb.overlay)
+        self.assertEqual([l.name for l in bb.lines], ["middle", "upper", "lower"])
+        mult = bb.settings[1]
+        self.assertEqual((mult.key, mult.default, mult.min, mult.max, mult.integer),
+                         ("mult", 2.0, 0.1, 20.0, False))
+        self.assertTrue(bb.settings[0].integer)
+        self.assertTrue(obv.needs_volume)
+
+    def test_a_bare_answer_still_reads(self):
+        ROUTES["/v1/indicators"] = (200, {}, json.dumps({"indicators": []}))
+        found = self.client().indicators()
+        self.assertEqual(list(found), [])
+        self.assertIsNone(found.access)
+        self.assertEqual(found.access_note, "")
+
+
+class TestIndicatorValues(Base):
+    def test_rows_parse_and_the_last_one_is_forming(self):
+        ROUTES["/v1/indicators/rsi"] = (200, {}, json.dumps({
+            "rows": [{"time": 100, "rsi": None},
+                     {"time": 160, "rsi": 61},
+                     {"time": 220, "rsi": 62.5, "closed": False}],
+            "params": {"period": 14}, "lines": ["rsi"]}))
+        rows = self.client().indicator("rsi", "otc", "EURUSD_otc")
+        self.assertEqual([r.time for r in rows], [100, 160, 220])
+        self.assertEqual([r.closed for r in rows], [True, True, False])
+        self.assertEqual(rows[0].values, {"rsi": None})
+        self.assertEqual(rows[1].values, {"rsi": 61.0})
+        self.assertIsInstance(rows[0], IndicatorValue)
+
+    def test_params_become_param_dot_key_and_decimals_survive(self):
+        ROUTES["/v1/indicators/bb"] = (200, {}, json.dumps({"rows": [
+            {"time": 1, "closed": False, "middle": 1.0, "upper": 1.2, "lower": 0.8}]}))
+        rows = self.client().indicator("bb", "forex", "EURUSD", tf=300, limit=50,
+                                       period=10, mult=2.5)
+        q = dict(urllib.parse.parse_qsl(SEEN["/v1/indicators/bb"].partition("?")[2]))
+        self.assertEqual(q, {"venue": "forex", "symbol": "EURUSD", "tf": "300",
+                             "limit": "50", "param.period": "10", "param.mult": "2.5"})
+        self.assertEqual(set(rows[0].values), {"middle", "upper", "lower"})
+
+    def test_defaults_send_no_params(self):
+        ROUTES["/v1/indicators/rsi"] = (200, {}, '{"rows": []}')
+        self.assertEqual(self.client().indicator("rsi", "otc", "EURUSD_otc"), [])
+        q = SEEN["/v1/indicators/rsi"].partition("?")[2]
+        self.assertNotIn("param.", q)
+        self.assertIn("tf=60", q)
+        self.assertIn("limit=300", q)
+
+    def test_a_server_validation_error_surfaces_with_its_message(self):
+        ROUTES["/v1/indicators/rsi"] = (400, {}, json.dumps({"error": "period must be 1-500"}))
+        with self.assertRaises(OTChartsError) as cm:
+            self.client().indicator("rsi", "otc", "EURUSD_otc", period=0)
+        self.assertIn("1-500", str(cm.exception))
+        self.assertEqual(cm.exception.status, 400)
+
+
+class TestIndicatorRefusals(Base):
+    def test_a_closed_indicator_is_a_plan_error_carrying_open_and_upgrade(self):
+        ROUTES["/v1/indicators/macd"] = (403, {}, json.dumps({
+            "error": "macd comes with the Indicators add-on", "indicator": "macd",
+            "open": ["rsi"], "upgrade": "https://otcharts.com/pricing#api"}))
+        with self.assertRaises(PlanError) as cm:
+            self.client().indicator("macd", "otc", "EURUSD_otc")
+        e = cm.exception
+        self.assertIsInstance(e, IndicatorNotOpen)
+        self.assertEqual(e.open, ["rsi"])
+        self.assertEqual(e.upgrade, "https://otcharts.com/pricing#api")
+        self.assertEqual(e.status, 403)
+
+    def test_an_ordinary_403_has_empty_open_and_no_upgrade(self):
+        ROUTES["/v1/candles"] = (403, {}, json.dumps({"error": "your plan does not open that book"}))
+        with self.assertRaises(PlanError) as cm:
+            self.client().candles("iq", "EURUSD-OTC")
+        self.assertNotIsInstance(cm.exception, IndicatorNotOpen)
+        self.assertEqual(cm.exception.open, [])
+        self.assertIsNone(cm.exception.upgrade)
+
+    def test_a_volume_indicator_without_volume_is_not_supported(self):
+        ROUTES["/v1/indicators/obv"] = (422, {}, json.dumps(
+            {"error": "obv needs volume and these bars carry none"}))
+        with self.assertRaises(NotSupported) as cm:
+            self.client().indicator("obv", "quotex", "EURUSD_otc")
+        self.assertEqual(cm.exception.status, 422)
+        self.assertIn("needs volume", str(cm.exception))
+        self.assertNotIsInstance(cm.exception, PlanError)
+
+    def test_neither_refusal_is_retried_on_a_stream(self):
+        for status, body, exc in (
+                (403, {"error": "no", "indicator": "macd", "open": ["rsi"]}, IndicatorNotOpen),
+                (422, {"error": "no volume"}, NotSupported)):
+            ROUTES["/v1/indicators/x/stream"] = (status, {}, json.dumps(body))
+            before = len(CALLS)
+            gen = self.client().indicator_stream("x", "otc", "EURUSD_otc", reconnect=True)
+            with self.assertRaises(exc):
+                next(gen)
+            self.assertEqual(len(CALLS) - before, 1, "must not reopen")
+
+
+class TestIndicatorStream(Base):
+    PATH = "/v1/indicators/rsi/stream"
+
+    def run_stream(self, body, **kw):
+        ROUTES[self.PATH] = (200, {"Content-Type": "text/event-stream"}, body)
+        return list(self.client().indicator_stream(
+            "rsi", "otc", "EURUSD_otc", reconnect=False, **kw))
+
+    def test_values_are_yielded_and_connected_is_not(self):
+        out = self.run_stream(sse(
+            ("connected", {"indicator": {"id": "rsi"}, "throttle_ms": 1000}),
+            ("value", {"time": 100, "closed": True, "rsi": 55.5}),
+            ("value", {"time": 160, "closed": False, "rsi": None})))
+        self.assertEqual([(v.time, v.closed, v.values) for v in out],
+                         [(100, True, {"rsi": 55.5}), (160, False, {"rsi": None})])
+
+    def test_params_and_tf_are_sent(self):
+        self.run_stream(sse(("value", {"time": 1, "closed": True, "rsi": 1})),
+                        tf=300, period=7)
+        q = dict(urllib.parse.parse_qsl(SEEN[self.PATH].partition("?")[2]))
+        self.assertEqual(q, {"venue": "otc", "symbol": "EURUSD_otc", "tf": "300",
+                             "param.period": "7"})
+
+    def test_dropped_unavailable_and_closed_do_not_stop_it(self):
+        out = self.run_stream(sse(
+            ("value", {"time": 1, "closed": True, "rsi": 1}),
+            ("dropped", {"dropped": ["EURUSD_otc"], "reason": "feed restarting"}),
+            ("unavailable", {"reason": "the indicator service is not answering"}),
+            ("closed", {"closed": ["EURUSD_otc"], "reason": "closed"}),
+            ("value", {"time": 2, "closed": True, "rsi": 2})))
+        self.assertEqual([v.time for v in out], [1, 2])
+
+    def test_replaced_ends_it_without_reconnecting(self):
+        ROUTES[self.PATH] = (200, {}, sse(
+            ("value", {"time": 1, "closed": True, "rsi": 1}),
+            ("replaced", {"reason": "a newer stream took this place"}),
+            ("value", {"time": 2, "closed": True, "rsi": 2})))
+        before = len(CALLS)
+        # reconnect=True: if replaced did not stop it, this would reopen forever.
+        out = list(self.client().indicator_stream("rsi", "otc", "EURUSD_otc", reconnect=True))
+        self.assertEqual([v.time for v in out], [1])
+        self.assertEqual(len(CALLS) - before, 1)
+
+    def test_junk_and_keepalives_are_skipped(self):
+        body = (": keepalive\n\nevent: value\ndata: nope\n\n"
+                + sse(("value", {"time": 5, "closed": True, "rsi": 9})))
+        self.assertEqual([v.time for v in self.run_stream(body)], [5])
+
+    def test_house_busy_is_retried_after_the_delay(self):
+        calls = {"n": 0}
+
+        def f(q):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 503, {"Retry-After": "0"}, json.dumps({"error": "busy"})
+            return 200, {}, sse(("value", {"time": 3, "closed": True, "rsi": 3}))
+        DYNAMIC[self.PATH] = f
+        try:
+            gen = self.client().indicator_stream("rsi", "otc", "EURUSD_otc", reconnect=True)
+            self.assertEqual(next(gen).time, 3)
+            gen.close()
+        finally:
+            del DYNAMIC[self.PATH]
+        self.assertEqual(calls["n"], 2)
+
+    def test_a_clean_end_reconnects_when_asked(self):
+        calls = {"n": 0}
+
+        def f(q):
+            calls["n"] += 1
+            return 200, {}, sse(("value", {"time": calls["n"], "closed": True, "rsi": 1}))
+        DYNAMIC[self.PATH] = f
+        try:
+            gen = self.client().indicator_stream("rsi", "otc", "EURUSD_otc",
+                                                 reconnect=True, max_backoff=0)
+            self.assertEqual([next(gen).time, next(gen).time], [1, 2])
+            gen.close()
+        finally:
+            del DYNAMIC[self.PATH]
+
+
+class TestUsageByBook(Base):
+    def test_per_book_numbers_and_none_for_no_limit(self):
+        ROUTES["/v1/usage"] = (200, {}, json.dumps({
+            "plan": "api_lite", "planName": "Lite", "books": ["otc"],
+            "requests": {"used": 1, "quota": 10, "remaining": 9, "resets": 5, "per": "day"},
+            "streams": {"open": 0, "limit": 1, "instrumentsPerStream": 5,
+                        "instrumentsPerStreamByBook": {"otc": 5, "quotex": 5, "forex": 1, "desk": None}},
+            "keys": 1}))
+        u = self.client().usage()
+        self.assertEqual(u.instruments_per_stream_by_book,
+                         {"otc": 5, "quotex": 5, "forex": 1, "desk": None})
+        self.assertEqual(u.instruments_per_stream, 5)
+        hash(u)   # still hashable
+
+    def test_an_older_server_reads_as_empty(self):
+        ROUTES["/v1/usage"] = (200, {}, TestUsage.BODY)
+        u = self.client().usage()
+        self.assertEqual(u.instruments_per_stream_by_book, {})
+        self.assertEqual(u.instruments_per_stream, 10)
+
+
+class TestNamedEventsOnPlainStream(Base):
+    def test_stream_still_reads_ticks_with_event_lines(self):
+        ROUTES["/v1/stream"] = (200, {}, sse(
+            ("connected", {"symbols": ["A"]}), ("tick", {"time": 1, "price": 2.5, "symbol": "A"})))
+        ticks = list(self.client().stream("forex", "A", reconnect=False))
+        self.assertEqual([(t.symbol, t.price) for t in ticks], [("A", 2.5)])
+
+    def test_the_forex_bar_snapshot_is_not_counted_as_a_second_tick(self):
+        body = (sse(("connected", {"symbols": ["EURUSD", "GBPUSD"]}),
+                    ("tick", {"time": 5, "price": 1.5, "symbol": "EURUSD"}))
+                + 'data: {"type":"tick","pair":"EURUSD","time":0,"close":1.5}\n\n'
+                + sse(("tick", {"time": 6, "price": 1.3, "symbol": "GBPUSD"})))
+        ROUTES["/v1/stream"] = (200, {}, body)
+        ticks = list(self.client().stream("forex", ["EURUSD", "GBPUSD"], reconnect=False))
+        self.assertEqual([(t.symbol, t.price) for t in ticks],
+                         [("EURUSD", 1.5), ("GBPUSD", 1.3)])

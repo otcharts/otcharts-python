@@ -12,20 +12,27 @@
         print(i.symbol, i.name)
     for tick in otc.stream("otc", ["EURUSD_otc", "GBPUSD_otc"]):
         print(tick.symbol, tick.price)                # many pairs, one stream
+    rsi = otc.indicator("rsi", "otc", "EURUSD_otc")   # indicators, same key
 
 Reads prices. Does not place trades, and never asks for broker credentials.
 Not affiliated with any broker named in this package.
 """
-from .client import Candle, Client, Instrument, Tick, Usage, Venue
+from .client import (
+    Candle, Client, Indicator, IndicatorLine, IndicatorList, IndicatorSetting,
+    IndicatorValue, Instrument, Tick, Usage, Venue,
+)
 from .errors import (
-    AuthError, HouseBusy, NotFound, OTChartsError, PlanError,
-    QuotaExceeded, TooManyStreams, TransportError,
+    AuthError, HouseBusy, IndicatorNotOpen, NotFound, NotSupported,
+    OTChartsError, PlanError, QuotaExceeded, TooManyStreams, TransportError,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 __all__ = [
     "Client", "Candle", "Tick", "Venue", "Instrument", "Usage",
     "OTChartsError", "AuthError", "PlanError", "NotFound",
     "QuotaExceeded", "TooManyStreams", "HouseBusy", "TransportError",
+    "IndicatorNotOpen", "NotSupported",
+    "Indicator", "IndicatorList", "IndicatorSetting", "IndicatorLine",
+    "IndicatorValue",
     "__version__",
 ]
